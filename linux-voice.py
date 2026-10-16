@@ -21,6 +21,9 @@ import numpy as np
 import sounddevice as sd
 from pynput import keyboard, mouse
 
+import evdev
+from evdev.events import KeyEvent
+
 # Minimum recording duration in seconds (avoid accidental triggers)
 MIN_RECORDING_SECONDS = 0.3
 
@@ -277,6 +280,79 @@ def _has_all_modifiers(pressed: set, required_types: set) -> bool:
             if keyboard.Key.cmd_l not in pressed and keyboard.Key.cmd_r not in pressed:
                 return False
     return True
+
+
+# evdev keycode -> pynput Key mapping
+_EVDEV_TO_PYNPUT = {
+    evdev.ecodes.KEY_LEFTCTRL: keyboard.Key.ctrl_l,
+    evdev.ecodes.KEY_RIGHTCTRL: keyboard.Key.ctrl_r,
+    evdev.ecodes.KEY_LEFTALT: keyboard.Key.alt_l,
+    evdev.ecodes.KEY_RIGHTALT: keyboard.Key.alt_r,
+    evdev.ecodes.KEY_LEFTSHIFT: keyboard.Key.shift_l,
+    evdev.ecodes.KEY_RIGHTSHIFT: keyboard.Key.shift_r,
+    evdev.ecodes.KEY_LEFTMETA: keyboard.Key.cmd_l,
+    evdev.ecodes.KEY_RIGHTMETA: keyboard.Key.cmd_r,
+    evdev.ecodes.KEY_SPACE: keyboard.Key.space,
+}
+
+LISTENER_BACKEND = CONFIG.get("hotkey", {}).get("listener_backend", "auto")
+
+
+def _find_evdev_keyboard():
+    """Find the best evdev keyboard device. Prefers keyd virtual keyboard."""
+    best_dev, best_count = None, 0
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == "keyd virtual keyboard":
+            if best_dev is not None:
+                best_dev.close()
+            return dev
+        caps = dev.capabilities()
+        count = len(caps.get(evdev.ecodes.EV_KEY, []))
+        if count > best_count and "ydotoold" not in dev.name:
+            if best_dev is not None:
+                best_dev.close()
+            best_dev = dev
+            best_count = count
+        else:
+            dev.close()
+    return best_dev
+
+
+class EvdevKeyboardListener(threading.Thread):
+    """Keyboard listener using evdev, compatible with keyd."""
+
+    def __init__(self, on_press, on_release):
+        super().__init__(daemon=True)
+        self.on_press = on_press
+        self.on_release = on_release
+        self._dev = _find_evdev_keyboard()
+        if self._dev is None:
+            raise OSError("no evdev keyboard device available")
+
+    def run(self):
+        print(f"  evdev listener: {self._dev.name} ({self._dev.path})")
+        for event in self._dev.read_loop():
+            if event.type != evdev.ecodes.EV_KEY:
+                continue
+            is_press = event.value in (KeyEvent.key_down, KeyEvent.key_hold)
+            is_release = event.value == KeyEvent.key_up
+            if not is_press and not is_release:
+                continue
+            key = _EVDEV_TO_PYNPUT.get(event.code)
+            if key is None:
+                key = keyboard.KeyCode.from_vk(event.code)
+            if is_press:
+                self.on_press(key)
+            else:
+                self.on_release(key)
+
+    def stop(self):
+        if self._dev:
+            self._dev.close()
 
 
 # Silence detection threshold (RMS value for 16-bit audio)
@@ -724,24 +800,39 @@ Instruction: {instruction}{context_note}"""
             print(f"  Mouse button: {'toggle' if MODE == 'toggle' else 'hold to'} record")
         print("Press Ctrl+C to exit\n")
 
+        use_evdev = LISTENER_BACKEND == "evdev"
+        if LISTENER_BACKEND == "auto":
+            try:
+                dev = _find_evdev_keyboard()
+                if dev is not None:
+                    dev.close()
+                    use_evdev = True
+            except Exception:
+                pass
+
         try:
-            # Start keyboard listener
-            kb_listener = keyboard.Listener(
-                on_press=self.on_press,
-                on_release=self.on_release,
-            )
+            if use_evdev:
+                kb_listener = EvdevKeyboardListener(
+                    on_press=self.on_press,
+                    on_release=self.on_release,
+                )
+            else:
+                kb_listener = keyboard.Listener(
+                    on_press=self.on_press,
+                    on_release=self.on_release,
+                )
             kb_listener.start()
 
-            # Start mouse listener if configured
             if MOUSE_BUTTON:
                 mouse_listener = mouse.Listener(on_click=self.on_click)
                 mouse_listener.start()
 
-            # Wait for keyboard listener (main thread)
             kb_listener.join()
         except Exception as e:
             print(f"\033[91mListener error: {e}\033[0m")
-            print("Make sure you're running on X11 with proper permissions.")
+            print("Make sure you're running on X11 with proper permissions,")
+            print("or add listener_backend = \"evdev\" to [hotkey] in config.toml")
+            print("and ensure your user is in the 'input' group.")
             sys.exit(1)
 
 
