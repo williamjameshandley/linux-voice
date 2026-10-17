@@ -245,6 +245,7 @@ language = "en"
 [output]
 mode = "type"        # "type" (xdotool) or "clipboard" (wl-copy/xclip)
 auto_paste = false   # Automatically paste after copying (Wayland: ydotool, X11: xdotool)
+clipboard_tool = "auto"  # "auto", "wl-copy" or "xclip" (auto uses xclip on GNOME Wayland)
 ```
 
 ### Backend Options

@@ -51,6 +51,9 @@ OUTPUT_MODE = CONFIG.get("output", {}).get("mode", "type")
 AUTO_PASTE = CONFIG.get("output", {}).get("auto_paste", False)
 # Paste shortcut: "ctrl+v" or "ctrl+shift+v" (plain text paste, works better in some apps)
 PASTE_SHORTCUT = CONFIG.get("output", {}).get("paste_shortcut", "ctrl+v")
+# Clipboard tool: "auto", "wl-copy" or "xclip". Auto uses xclip on GNOME Wayland,
+# where wl-copy needs focus and blocks when run from a background service.
+CLIPBOARD_TOOL = CONFIG.get("output", {}).get("clipboard_tool", "auto")
 
 # Backend configuration (openai or groq)
 BACKEND = CONFIG.get("transcription", {}).get("backend", "openai")
@@ -172,7 +175,14 @@ def output_text(text: str) -> bool:
 
     if OUTPUT_MODE == "clipboard":
         # Use wl-copy for Wayland, fall back to xclip for X11
-        if session_type == "wayland":
+        use_wl_copy = session_type == "wayland"
+        if CLIPBOARD_TOOL == "auto":
+            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+            if use_wl_copy and "gnome" in desktop and shutil.which("xclip"):
+                use_wl_copy = False
+        else:
+            use_wl_copy = CLIPBOARD_TOOL == "wl-copy"
+        if use_wl_copy:
             result = subprocess.run(
                 ["wl-copy", "--type", "text/plain", "--", text],
                 check=False,
