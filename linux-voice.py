@@ -47,6 +47,7 @@ PROMPT = CONFIG.get("transcription", {}).get("prompt", "")
 REPLACEMENTS = CONFIG.get("replacements", {})
 
 BACKEND = CONFIG.get("transcription", {}).get("backend", "openai")
+BASE_URL = CONFIG.get("transcription", {}).get("base_url", None)
 WHISPER_MODEL = CONFIG.get("transcription", {}).get("model", None)
 if WHISPER_MODEL is None:
     WHISPER_MODEL = "whisper-large-v3-turbo" if BACKEND == "groq" else "whisper-1"
@@ -101,12 +102,39 @@ LEDGER_PATH = (
 )
 
 
-def log_ledger(mode: str, text: str, window: str, result: str):
+# Every recording that reaches transcription is kept here; its ledger entries
+# name it, pairing audio with the model's transcript.
+RECORDINGS_DIR = LEDGER_PATH.parent / "recordings"
+
+LEDGER_ENABLED = CONFIG.get("ledger", {}).get("enabled", True)
+RECORDINGS_ENABLED = CONFIG.get("ledger", {}).get("recordings", True)
+
+
+def log_ledger(mode: str, text: str, window: str, result: str,
+               recording: str | None = None, transcript: str | None = None):
+    if not LEDGER_ENABLED:
+        return
     LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
     entry = {"ts": int(time.time()), "mode": mode, "text": text,
-             "window_title": window, "result": result}
+             "window_title": window, "result": result,
+             "recording": recording, "model": WHISPER_MODEL,
+             "transcript": transcript}
     with LEDGER_PATH.open("a") as f:
         f.write(json.dumps(entry) + "\n")
+
+
+def save_recording(audio: np.ndarray) -> str | None:
+    """Write audio as 16-bit mono WAV in RECORDINGS_DIR; return its file name."""
+    if not RECORDINGS_ENABLED:
+        return None
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f".{time.time_ns() % 10**9:09d}Z.wav"
+    with wave.open(str(RECORDINGS_DIR / name), "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(audio.tobytes())
+    return name
 
 
 _submit_cfg = CONFIG.get("hotkey_submit", {})
@@ -151,10 +179,9 @@ def apply_replacements(text: str) -> str:
     return text
 
 
-def check_connectivity(timeout: float = 2.0) -> bool:
+def check_connectivity(host: str, timeout: float = 2.0) -> bool:
     """Quick check for internet connectivity to API endpoint."""
     import socket
-    host = "api.groq.com" if BACKEND == "groq" else "api.openai.com"
     try:
         socket.create_connection((host, 443), timeout=timeout)
         return True
@@ -209,10 +236,10 @@ class VoiceRecorder:
     def __init__(self, platform):
         if BACKEND == "groq":
             from groq import Groq
-            self.client = Groq()
+            self.client = Groq(base_url=BASE_URL)
         else:
             from openai import OpenAI
-            self.client = OpenAI()
+            self.client = OpenAI(base_url=BASE_URL)
         self.platform = platform
         self.recording = False
         self.audio_data = []
@@ -362,8 +389,10 @@ Instruction: {instruction}{context_note}"""
 
         print("\033[93m◌ Processing...\033[0m", flush=True)
 
+        recording = save_recording(audio)
         threading.Thread(
-            target=self._transcribe_and_type, args=(audio, self.submit_mode, self.edit_mode),
+            target=self._transcribe_and_type,
+            args=(audio, self.submit_mode, self.edit_mode, recording),
             daemon=True,
         ).start()
 
@@ -377,15 +406,16 @@ Instruction: {instruction}{context_note}"""
         except Exception:
             return str(self.active_app)
 
-    def _transcribe_and_type(self, audio: np.ndarray, submit: bool = False, edit: bool = False):
+    def _transcribe_and_type(self, audio: np.ndarray, submit: bool = False, edit: bool = False,
+                             recording: str | None = None):
         import time
         t0 = time.time()
         mode = "edit" if edit else ("submit" if submit else "insert")
         window = self._window_title()
         try:
-            if not check_connectivity():
+            if not check_connectivity(self.client.base_url.host):
                 print("\033[91mNo internet connection\033[0m")
-                log_ledger(mode, "", window, "no-internet")
+                log_ledger(mode, "", window, "no-internet", recording)
                 # Preserve the first failed recording until it is explicitly recovered.
                 recovery_path = Path("/tmp/linux-voice-recovery.wav")
                 if recovery_path.exists():
@@ -423,20 +453,20 @@ Instruction: {instruction}{context_note}"""
                 file=file_buffer,
                 language=LANGUAGE,
                 prompt=PROMPT,
-                response_format="text",
+                response_format="json",
                 temperature=0.0,
             )
             t1 = time.time()
 
-            text = transcript.strip()
+            text = transcript.text.strip()
             if not text:
                 print("(no speech detected)")
-                log_ledger(mode, "", window, "no-speech")
+                log_ledger(mode, "", window, "no-speech", recording, transcript.text)
                 return
 
             if text.lower() in ("recover", "recover.", "recovery", "recovery."):
                 print("Voice command: recover")
-                log_ledger(mode, text, window, "recover-command")
+                log_ledger(mode, text, window, "recover-command", recording, transcript.text)
                 self.recover_audio()
                 return
 
@@ -455,7 +485,7 @@ Instruction: {instruction}{context_note}"""
 
                 self.platform.type_text(corrected)
                 self.last_typed_text = corrected
-                log_ledger(mode, corrected, window, "typed")
+                log_ledger(mode, corrected, window, "typed", recording, transcript.text)
             else:
                 text = apply_replacements(text)
                 print(f"\033[94m→ {text}\033[0m ({t1-t0:.1f}s)", flush=True)
@@ -463,7 +493,8 @@ Instruction: {instruction}{context_note}"""
                 self.platform.type_text(text)
                 self.last_typed_text = text
                 log_ledger(mode, text, window,
-                           "typed+submitted" if submit else "typed")
+                           "typed+submitted" if submit else "typed",
+                           recording, transcript.text)
 
                 if submit:
                     import time
@@ -471,7 +502,7 @@ Instruction: {instruction}{context_note}"""
                     self.platform.press_key("Return")
         except Exception as e:
             print(f"\033[91mError: {e}\033[0m")
-            log_ledger(mode, "", window, f"error: {e}")
+            log_ledger(mode, "", window, f"error: {e}", recording)
 
     def recover_audio(self):
         """Recover and transcribe audio from a failed attempt."""

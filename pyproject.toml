@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-voice"
-version = "0.5.1"
+version = "0.7.0"
 description = "Voice-to-text dictation tool for Linux (X11) and macOS"
 requires-python = ">=3.11"
 dependencies = [
