@@ -1,8 +1,8 @@
 # linux-voice
 
 Voice-to-text dictation for Linux/X11 and macOS. It records while a hotkey is
-held, sends the recording to OpenAI or Groq, and inserts the transcription into
-the window that was focused when recording began.
+held, sends the recording to OpenAI, Groq, or an OpenAI-compatible endpoint, and
+inserts the transcription into the window that was focused when recording began.
 
 Correct, minimal documentation is best. Omission is preferable to an
 unsupported or obsolete claim. Incorrect documentation is worst.
@@ -65,12 +65,15 @@ uv run python linux-voice.py --uninstall-agent
 
 Configuration is read from `~/.config/linux-voice/config.toml`. API keys may be
 provided as `OPENAI_API_KEY` or `GROQ_API_KEY`, or as `api_key` in the
-`[transcription]` table.
+`[transcription]` table. Set `base_url` in `[transcription]` (or
+`OPENAI_BASE_URL` / `GROQ_BASE_URL` in the environment) to use a custom API
+endpoint.
 
 ```toml
 [transcription]
 backend = "openai"              # or "groq"
 language = "en"
+# base_url = "https://api.example.com/v1"
 # model = "whisper-1"
 # llm_model = "gpt-4o-mini"
 # prompt = "Names and domain vocabulary"
@@ -94,6 +97,10 @@ modifiers = ["ctrl", "alt"]
 
 [replacements]
 "^[Ss]lash " = "/"
+
+[ledger]
+enabled = true
+recordings = true
 ```
 
 `LINUX_VOICE_MODE` overrides `hotkey.mode`.
@@ -117,11 +124,17 @@ If connectivity fails, the program preserves one recording at
 `linux-voice --recover`, after connectivity returns. A second failed recording
 does not overwrite the first.
 
-Every transcription outcome is appended to
+By default, every transcription outcome is appended to
 `$XDG_STATE_HOME/linux-voice/ledger.jsonl`, or
 `~/.local/state/linux-voice/ledger.jsonl` when `XDG_STATE_HOME` is unset. It
-includes the captured window title and whether text was typed. This is the
-recovery record when text reaches the wrong window or an insertion fails.
+includes the captured window title, whether text was typed, the model, the raw
+transcript, and the recording file name. This is the recovery record when text
+reaches the wrong window or an insertion fails.
+
+Every recording sent for transcription is also saved as a mono 16-bit WAV in
+`recordings/` beside the ledger (`$XDG_STATE_HOME/linux-voice/recordings/`).
+Both are enabled by default; set `enabled = false` or `recordings = false`
+under `[ledger]` to turn off the ledger or recording storage independently.
 
 ## Operations
 
